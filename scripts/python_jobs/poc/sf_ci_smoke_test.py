@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CI smoke test (POC) — same idea as the team's sf_ci_smoke_test.py, but auth
+CI smoke test (POC) - same idea as the team's sf_ci_smoke_test.py, but auth
 comes from GitHub Environment secrets (key-pair / JWT), not SNOWFLAKE_PASSWORD.
 
 Test 1: live SELECT on DEV_GOLD.DBO.DimFuelTypes (exclude sys/hash cols)
@@ -40,9 +40,11 @@ FROM DEV_GOLD.DBO.DimFuelTypes
 """
 
 # --- Test 2: Cortex reachability (from automation team's smoke test) ----------
-# Model name can be overridden with env CORTEX_MODEL if the account differs.
+# Prefer an in-region model for CI. Claude/OpenAI often need
+# ALTER ACCOUNT SET CORTEX_ENABLED_CROSS_REGION = 'ANY_REGION';
+# Override with env CORTEX_MODEL if your account allows a different model.
 CORTEX_MODEL = (
-    __import__("os").environ.get("CORTEX_MODEL") or "claude-sonnet-4-5"
+    __import__("os").environ.get("CORTEX_MODEL") or "llama3.1-8b"
 ).strip()
 CORTEX_SQL = (
     f"SELECT SNOWFLAKE.CORTEX.COMPLETE('{CORTEX_MODEL}', "
@@ -78,11 +80,11 @@ def write_html(df: pd.DataFrame, cortex_result: str, cortex_ok: bool) -> None:
   </style>
 </head>
 <body>
-  <h1>SF CI Smoke Test — POC</h1>
+  <h1>SF CI Smoke Test - POC</h1>
   <div class="meta">Generated {html.escape(generated)}</div>
 
   <div class="card">
-    <h2>Test 1 — DimFuelTypes SELECT
+    <h2>Test 1 - DimFuelTypes SELECT
       <span class="badge" style="background:#28a745">PASS</span>
     </h2>
     <p>Rows: {len(df)} | Columns: {len(df.columns)}</p>
@@ -91,7 +93,7 @@ def write_html(df: pd.DataFrame, cortex_result: str, cortex_ok: bool) -> None:
   </div>
 
   <div class="card">
-    <h2>Test 2 — Cortex reachability
+    <h2>Test 2 - Cortex reachability
       <span class="badge" style="background:{badge}">{cortex_label}</span>
     </h2>
     <pre>{html.escape(CORTEX_SQL)}</pre>
@@ -120,7 +122,7 @@ def main() -> int:
             print(f"Rows: {len(df)}  Columns: {list(df.columns)}")
             df.to_csv(CSV_PATH, index=False)
             print(f"Wrote CSV: {CSV_PATH.resolve()}")
-        except Exception as exc:  # noqa: BLE001 — POC: report and continue to Cortex
+        except Exception as exc:  # noqa: BLE001 - POC: report and continue to Cortex
             failures.append(f"Test 1 failed: {exc}")
             print(f"ERROR Test 1: {exc}")
             df = pd.DataFrame()
@@ -152,7 +154,7 @@ def main() -> int:
             print(f"  - {msg}")
         return 1
 
-    print("\nPOC succeeded — both tests passed. Download the Actions artifact.")
+    print("\nPOC succeeded - both tests passed. Download the Actions artifact.")
     return 0
 
 

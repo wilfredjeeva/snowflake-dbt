@@ -1,0 +1,58 @@
+# Branch cleanup - dbt repo caller (thin wrapper around the reusable workflow).
+#
+# Schedule : Mondays 03:00 UTC = 08:30 IST (scheduled runs always use the default branch).
+# Manual   : Actions > branch-cleanup > Run workflow. dry_run defaults to TRUE (report only).
+#
+# Flow     : discover -> HTML discovery report -> approval gate (Environment
+#            "branch-cleanup", required reviewers) -> delete -> HTML deletion report.
+#            Scheduled runs are NOT dry-run: they stop at the approval gate until a
+#            reviewer approves; nothing is deleted without that approval.
+#
+# One-time setup (Settings > Environments > New environment "branch-cleanup"):
+#   - Required reviewers: Paul + Sohail (turn OFF "Prevent self-review" if either of you
+#     triggers a manual run and also needs to approve it)
+#   - Deployment branches: Selected branches > main only
+#   - (Recommended) Do not add secrets to this environment - none are needed.
+
+name: branch-cleanup
+run-name: "Branch cleanup (${{ github.event_name == 'schedule' && 'scheduled' || (inputs.dry_run && 'dry-run' || 'manual') }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "true = report only (no deletion, no approval gate). false = report, then wait for approval, then delete."
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 3 * * 1"
+
+# Never run two cleanups at once; never cancel one that may be mid-deletion.
+concurrency:
+  group: branch-cleanup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    name: Branch cleanup
+    # dbt repo hosts the reusable workflow, so the local path is used here.
+    uses: ./.github/workflows/branch-cleanup-reusable.yml
+    # Caller must grant the maximum the reusable jobs need (jobs inside it narrow further).
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+    with:
+      base_branch: main
+      branch_prefixes: "feature/,feat/,chore/,fix/"
+      promote_prefix: "promote-"
+      retention_days: 30
+      promote_retention_days: 7
+      proof_mode: promote          # feature -> test, then promote-<sha12> -> main
+      deny_list: "main,master,test,develop,dev,adf_publish"
+      max_deletions: 25
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      delete_environment: branch-cleanup

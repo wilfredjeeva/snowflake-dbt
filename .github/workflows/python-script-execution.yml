@@ -1,8 +1,8 @@
-# On-demand Python → Snowflake (Environment secrets).
-# POC default: DimFuelTypes SELECT + Cortex reachability; uploads CSV + HTML.
+# On-demand Python/SQL > Snowflake (Environment secrets).
+# Pass a .py job OR a .sql file (e.g. scripts/SQL/*.sql); uploads CSV + HTML.
 
-name: poc-python-snowflake
-run-name: "Python → ${{ inputs.target_env }}  [${{ inputs.run_title }}]"
+name: python-script-execution
+run-name: "Python > ${{ inputs.target_env }}  [${{ inputs.run_title }}]"
 
 on:
   workflow_dispatch:
@@ -23,17 +23,16 @@ on:
           - prod
         default: DEV
       script_path:
-        description: "Repo path to YOUR script (must already be on this branch)"
+        description: "Path on THIS branch to your .sql or .py (e.g. scripts/SQL/my_query.sql) — no fixed file; type any path you committed"
         required: true
         type: string
-        default: "scripts/python_jobs/poc/sf_ci_smoke_test.py"
 
 permissions:
   contents: read
 
 jobs:
   run_python:
-    name: "Python → ${{ inputs.target_env }}"
+    name: "Python > ${{ inputs.target_env }}"
     runs-on: ubuntu-latest
     environment: ${{ inputs.target_env }}
     timeout-minutes: 60
@@ -44,7 +43,7 @@ jobs:
           echo "=================================================="
           echo "  Title  : ${{ inputs.run_title }}"
           echo "  Env    : ${{ inputs.target_env }}"
-          echo "  Script : ${{ inputs.script_path }}"
+          echo "  Job    : ${{ inputs.script_path }}"
           echo "  Branch : ${{ github.ref_name }}"
           echo "  Actor  : ${{ github.actor }}"
           echo "=================================================="
@@ -65,7 +64,7 @@ jobs:
           printf '%s' "${{ secrets.SNOWFLAKE_PRIVATE_KEY }}" > $HOME/sf_key.p8
           chmod 600 $HOME/sf_key.p8
 
-      - name: Run Python script
+      - name: Run Python or SQL job
         env:
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
           SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
@@ -78,13 +77,27 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/scripts
         run: |
           set -euo pipefail
-          SCRIPT="${{ inputs.script_path }}"
-          if [ ! -f "$SCRIPT" ]; then
-            echo "::error::Script not found on this branch: $SCRIPT"
+          JOB="${{ inputs.script_path }}"
+          if [ ! -f "$JOB" ]; then
+            echo "::error::File not found on this branch: $JOB"
             exit 1
           fi
           mkdir -p output
-          python "$SCRIPT"
+          case "${JOB##*.}" in
+            sql|SQL)
+              echo "Detected .sql — running via scripts/python/run_sql.py"
+              export SQL_FILE="$JOB"
+              python scripts/python/run_sql.py
+              ;;
+            py|PY)
+              echo "Detected .py — running script directly"
+              python "$JOB"
+              ;;
+            *)
+              echo "::error::Unsupported file type (use .py or .sql): $JOB"
+              exit 1
+              ;;
+          esac
 
       - name: Upload CSV + HTML proof artifacts
         if: always()

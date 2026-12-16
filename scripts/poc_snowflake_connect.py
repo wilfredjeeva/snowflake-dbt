@@ -25,7 +25,7 @@ PROOF_SQL = """
 SELECT
     SEQ4()                              AS ROW_ID,
     UNIFORM(1, 100, RANDOM())           AS RANDOM_SCORE,
-    'poc-python-snowflake'              AS JOB_NAME,
+    'python-script-execution'           AS JOB_NAME,
     CURRENT_USER()                      AS SF_USER,
     CURRENT_ROLE()                      AS SF_ROLE,
     CURRENT_DATABASE()                  AS SF_DATABASE,

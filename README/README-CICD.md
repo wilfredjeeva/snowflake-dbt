@@ -15,7 +15,7 @@ feature/*  ──PR──►  test  ──[promote] PR──►  main
 
 | Branch | Deploys to | Trigger |
 |---|---|---|
-| `feature/*` | DEV (optional, manual) | `manual-selective-deploy-to-dev` — `workflow_dispatch` |
+| `feature/*` | DEV (optional, manual) | `deploy-to-dev` — `workflow_dispatch` |
 | `feature/*` | — | PR validation only (`pr-build-validate.yml`) |
 | `test` | TEST → PREPROD → opens promote PR to `main` | PR merged into `test` (merge commit), or `workflow_dispatch` |
 | `main` | PROD | Push / merge to `main` only (never a `promote-*` branch) |
@@ -35,12 +35,14 @@ feature/*  ──PR──►  test  ──[promote] PR──►  main
 | `pr-build-validate.yml` | dbt compile + lint on every PR | `pull_request` to `test` or `main` |
 | `deploy-to-test-preprod.yml` | Selective build → TEST → PREPROD (approval) → open promote PR to `main` | PR closed/merged into `test`, or `workflow_dispatch` |
 | `deploy-to-prod.yml` | Selective build → PROD (approval gate) | Push to `main`, or `workflow_dispatch` on `main` |
-| `manual-selective-deploy-to-dev.yml` | Targeted (or full) `dbt build` → DEV from a **feature branch** | `workflow_dispatch` only |
+| `deploy-to-dev.yml` | Targeted (or full) `dbt build` → DEV from a **feature branch** | `workflow_dispatch` only |
 | `manual-selective-deploy-to-test.yml` | Targeted `dbt build --select` → TEST | `workflow_dispatch` only |
 | `manual-selective-deploy-to-preprod.yml` | Targeted `dbt build --select` → PREPROD | `workflow_dispatch` only |
 | `manual-selective-deploy-to-prod.yml` | Targeted `dbt build --select` → PROD (**always checks out `main`**) | `workflow_dispatch` from `main` only |
 | `manual-selective-test.yml` | Targeted **`dbt test` only** (no model rebuild, no `snow dbt deploy`) → TEST / PREPROD / PROD | `workflow_dispatch` only |
-| `poc-python-snowflake.yml` | **POC** — run a custom Python script with Snowflake env secrets (key-pair) | `workflow_dispatch` only |
+| `dbt-seed-to-dev.yml` | `dbt seed`: load a committed CSV (`datahub_refinery/seeds/**/*.csv`) into Snowflake DEV (`--select` + optional `target_schema`). **Feature branches only** | `workflow_dispatch` only |
+| `branch-cleanup.yml` + `branch-cleanup-reusable.yml` | Weekly stale-branch cleanup: discovery HTML report → approval gate (`branch-cleanup` environment) → delete → deletion HTML report. Reusable by the ADF repos (template: `README/branch-cleanup/adf-caller.example.yml`) | `schedule` (Mon 03:00 UTC) + `workflow_dispatch` (dry-run by default) |
+| `python-script-execution.yml` | Run a custom Python (`.py`) or SQL (`.sql`) job with Snowflake env secrets (key-pair) | `workflow_dispatch` only |
 | `manual-full-build-deploy-to-test.yml` | Full build of `test` → TEST | `workflow_dispatch` only |
 | `manual-full-build-deploy-to-preprod.yml` | Full build of `test` → PREPROD | `workflow_dispatch` only |
 | `manual-full-build-deploy-to-prod.yml` | Full build of `main` → PROD | `workflow_dispatch` only |
@@ -151,7 +153,7 @@ Notes:
 
 ### Manual selective DEV (feature branches)
 
-Use **`manual-selective-deploy-to-dev`** when a developer would otherwise run models in the Snowflake/dbt DEV VM. Actions keeps going if the laptop/VM disconnects.
+Use **`deploy-to-dev`** when a developer would otherwise run models in the Snowflake/dbt DEV VM. Actions keeps going if the laptop/VM disconnects.
 
 | Input | Purpose |
 |---|---|
@@ -161,7 +163,7 @@ Use **`manual-selective-deploy-to-dev`** when a developer would otherwise run mo
 | `dbt_exclude` | Optional `dbt --exclude` (hitchhiker tests). |
 | `reason` | Audit note (ticket / what you are testing). |
 
-**“Workflow dispatch unavailable”** — you picked a feature branch that does not contain `manual-selective-deploy-to-dev.yml`. Copying the file into a VM is not enough; it must be **committed and pushed on that feature branch**. After the file is on `test`, merge/rebase `test` into the feature branch, then select the feature branch again.
+**“Workflow dispatch unavailable”** — you picked a feature branch that does not contain `deploy-to-dev.yml`. Copying the file into a VM is not enough; it must be **committed and pushed on that feature branch**. After the file is on `test`, merge/rebase `test` into the feature branch, then select the feature branch again.
 
 **Restrict `test` and `main` on the DEV environment** (GitHub UI, not YAML):
 
@@ -176,7 +178,7 @@ DEV is a **shared** warehouse/database. Two developers running at once can colli
 
 ### POC — custom Python → Snowflake (Environment secrets)
 
-Use **`poc-python-snowflake`** for on-demand Python jobs with the same Environment secrets as dbt CI (key-pair / JWT). Cron comes later — today is **Run workflow** only.
+Use **`python-script-execution`** for on-demand Python/SQL jobs with the same Environment secrets as dbt CI (key-pair / JWT). Cron comes later — today is **Run workflow** only.
 
 | Input | Purpose |
 |---|---|
@@ -189,7 +191,7 @@ Use **`poc-python-snowflake`** for on-demand Python jobs with the same Environme
 **How teammates run their own scripts**
 
 1. Commit script under `scripts/python_jobs/<team_or_name>/my_job.py` (use `sf_connect.connect()` — see `scripts/python_jobs/README.md`).
-2. Actions → **poc-python-snowflake** → **Run workflow**.
+2. Actions → **python-script-execution** → **Run workflow**.
 3. Set **script_path** to that file (must already exist on the branch you dispatch from).
 4. Download nothing required — stdout in **Run Python script** is the evidence.
 
@@ -220,7 +222,7 @@ All manual selective **deploy** workflows share: `run_title` (Actions run name),
 
 | Workflow | Checkout | Use when |
 |---|---|---|
-| `manual-selective-deploy-to-dev` | Branch dropdown (**Use workflow from**) | Feature-branch models in Snowflake DEV |
+| `deploy-to-dev` | Branch dropdown (**Use workflow from**) | Feature-branch models in Snowflake DEV |
 | `manual-selective-deploy-to-test` | Input `branch` (prefer `test`) | Targeted TEST rebuild |
 | `manual-selective-deploy-to-preprod` | Input `branch` | Targeted PREPROD rebuild |
 | `manual-selective-deploy-to-prod` | **Always `main`** | Rebuild models already on `main` after a missed selective PROD run |
@@ -384,12 +386,12 @@ Every deploy workflow runs `scripts/validate_metadata.py` before dbt build. Ever
 
 ### DEV: “Workflow dispatch unavailable”
 
-**Cause:** **Use workflow from** is a feature branch that does not have `manual-selective-deploy-to-dev.yml` (paste into a VM / only committing on `test` is not enough).  
+**Cause:** **Use workflow from** is a feature branch that does not have `deploy-to-dev.yml` (paste into a VM / only committing on `test` is not enough).  
 **Fix:** Commit and push this workflow onto that feature branch, or merge/rebase `test` (after the YAML is on `test`) into the feature branch. Then select the **feature** branch again — not `test` or `main`.
 
 ### DEV workflow is missing from the branch dropdown
 
-**Cause:** `manual-selective-deploy-to-dev.yml` is not on that feature branch yet.  
+**Cause:** `deploy-to-dev.yml` is not on that feature branch yet.  
 **Fix:** Merge or rebase `test` (once this file is on `test`) into the feature branch, then select it under **Use workflow from**.
 
 ### Manual full-build — when to use

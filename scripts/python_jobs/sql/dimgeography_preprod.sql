@@ -1,0 +1,4 @@
+-- Sai sample: PREPROD DimGeography (first 100 rows)
+SELECT *
+FROM PREPROD_GOLD.GEOGRAPHY.DIMGEOGRAPHY
+LIMIT 100;

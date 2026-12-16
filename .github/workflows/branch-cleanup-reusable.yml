@@ -1,0 +1,447 @@
+# Reusable: stale branch cleanup (discover -> HTML report -> approval gate -> delete -> HTML report)
+#
+# Called by thin per-repo callers (dbt + 2 ADF repos). See:
+#   .github/workflows/branch-cleanup.yml            (dbt caller)
+#   README/branch-cleanup/adf-caller.example.yml    (ADF caller template)
+#
+# Phase 1  discover : read-only. Lists branches that WOULD be deleted and why others are
+#                     excluded. Uploads HTML + JSON report. Never deletes.
+# Phase 2  delete   : runs only if dry_run=false AND there is something to delete.
+#                     Job uses a GitHub Environment with REQUIRED REVIEWERS, so it pauses
+#                     until an approver clicks Approve after reading the Phase 1 report.
+#                     Re-verifies every branch right before deleting (tip unchanged, no open
+#                     PR), then uploads a deletion HTML + JSON report (with restore commands).
+#
+# Two kinds of branches are considered (everything else is ignored, never touched):
+#   feature  - name starts with one of branch_prefixes (feature/, feat/, chore/, fix/)
+#              Eligible only if ALL are true:
+#                * last commit older than retention_days
+#                * not protected, no open PR from it, no open PR targeting it
+#                * merge proof for the EXACT current tip (see proof_mode)
+#   promote  - name starts with promote_prefix (auto-generated, nobody develops here)
+#              Eligible if last commit older than promote_retention_days, not protected,
+#              and no open PR (deleting a branch with an open PR would close that PR).
+#
+# proof_mode
+#   promote    dbt repo: feature branches are merged into `test`, and a bot opens
+#              promote-<first 12 chars of feature tip> -> main. Proof = that promote PR
+#              was merged into base_branch.
+#   merged-pr  ADF repos: proof = a PR from the branch into base_branch was merged AND its
+#              head SHA equals the branch's current tip (works for squash merges too;
+#              later commits on the branch => no proof => kept).
+#
+# Fail closed: any API error or missing data => branch excluded, never deleted.
+# Restore a deleted branch:  git push origin <sha>:refs/heads/<branch-name>
+
+name: branch-cleanup-reusable
+
+on:
+  workflow_call:
+    inputs:
+      base_branch:
+        description: "Branch that merged work must reach (collaboration/default branch)"
+        type: string
+        default: "main"
+      branch_prefixes:
+        description: "Comma-separated allow-list of feature branch prefixes"
+        type: string
+        default: "feature/,feat/,chore/,fix/"
+      promote_prefix:
+        description: "Prefix of auto-generated promote branches"
+        type: string
+        default: "promote-"
+      retention_days:
+        description: "Feature branches: minimum age (days since last commit) before deletion"
+        type: number
+        default: 30
+      promote_retention_days:
+        description: "Promote branches: minimum age (days since last commit) before deletion"
+        type: number
+        default: 7
+      proof_mode:
+        description: "promote (dbt repo) or merged-pr (ADF repos)"
+        type: string
+        default: "promote"
+      deny_list:
+        description: "Comma-separated branch names that are never touched (safety net)"
+        type: string
+        default: "main,master,test,develop,dev,adf_publish"
+      max_deletions:
+        description: "Max branches deleted per run (oldest first)"
+        type: number
+        default: 25
+      dry_run:
+        description: "true = discovery + report only; the delete job is skipped"
+        type: boolean
+        default: true
+      delete_environment:
+        description: "GitHub Environment with required reviewers that gates the delete job"
+        type: string
+        default: "branch-cleanup"
+
+permissions:
+  contents: read
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Phase 1 - Discover (read-only)
+  # --------------------------------------------------------------------------
+  discover:
+    name: Phase 1 - Discover branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible_count: ${{ steps.discover.outputs.eligible_count }}
+      planned_count: ${{ steps.discover.outputs.planned_count }}
+
+    steps:
+      - name: Discover eligible branches
+        id: discover
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          BRANCH_PREFIXES: ${{ inputs.branch_prefixes }}
+          PROMOTE_PREFIX: ${{ inputs.promote_prefix }}
+          RETENTION_DAYS: ${{ inputs.retention_days }}
+          PROMOTE_RETENTION_DAYS: ${{ inputs.promote_retention_days }}
+          PROOF_MODE: ${{ inputs.proof_mode }}
+          DENY_LIST: ${{ inputs.deny_list }}
+          MAX_DELETIONS: ${{ inputs.max_deletions }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DELETE_ENV: ${{ inputs.delete_environment }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const DAY = 86400000;
+            const csv = (v) => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
+
+            const baseBranch = process.env.BASE_BRANCH.trim();
+            const prefixes = csv(process.env.BRANCH_PREFIXES);
+            const promotePrefix = process.env.PROMOTE_PREFIX.trim();
+            const denyList = new Set(csv(process.env.DENY_LIST));
+            denyList.add(baseBranch);
+            const retentionDays = Number(process.env.RETENTION_DAYS);
+            const promoteRetentionDays = Number(process.env.PROMOTE_RETENTION_DAYS);
+            const maxDeletions = Number(process.env.MAX_DELETIONS);
+            const proofMode = process.env.PROOF_MODE.trim();
+            const dryRun = process.env.DRY_RUN === 'true';
+
+            // ---- input validation (fail early, never "guess") ----
+            const errors = [];
+            if (!prefixes.length) errors.push('branch_prefixes must not be empty.');
+            if (!promotePrefix) errors.push('promote_prefix must not be empty.');
+            if (!['promote', 'merged-pr'].includes(proofMode)) errors.push(`proof_mode must be 'promote' or 'merged-pr' (got '${proofMode}').`);
+            if (!Number.isFinite(retentionDays) || retentionDays < 7) errors.push('retention_days must be a number >= 7.');
+            if (!Number.isFinite(promoteRetentionDays) || promoteRetentionDays < 1) errors.push('promote_retention_days must be a number >= 1.');
+            if (!Number.isFinite(maxDeletions) || maxDeletions < 1) errors.push('max_deletions must be a number >= 1.');
+            if (prefixes.some(p => p.length < 3)) errors.push('Each branch prefix must be at least 3 characters (e.g. feat/).');
+            if (errors.length) {
+              core.setFailed(`Invalid inputs: ${errors.join(' ')}`);
+              return;
+            }
+
+            // ---- helpers ----
+            async function lastCommitMs(sha) {
+              const c = await github.rest.git.getCommit({ owner, repo, commit_sha: sha });
+              const times = [c.data.committer?.date, c.data.author?.date]
+                .filter(Boolean).map(d => new Date(d).getTime()).filter(Number.isFinite);
+              return times.length ? Math.max(...times) : null;
+            }
+            async function listPRs(params) {
+              return github.paginate(github.rest.pulls.list, { owner, repo, per_page: 100, ...params });
+            }
+
+            const branches = await github.paginate(github.rest.repos.listBranches, { owner, repo, per_page: 100 });
+            core.info(`Branches in repo: ${branches.length}`);
+
+            const report = [];
+            for (const branch of branches) {
+              const name = branch.name;
+              if (denyList.has(name)) continue;
+
+              const isPromote = name.startsWith(promotePrefix);
+              const isFeature = !isPromote && prefixes.some(p => name.startsWith(p));
+              if (!isPromote && !isFeature) continue;   // not ours: never reported, never touched
+
+              const kind = isPromote ? 'promote' : 'feature';
+              const minAge = isPromote ? promoteRetentionDays : retentionDays;
+              const tip = branch.commit.sha;
+              const reasons = [];
+              let ageDays = null;
+              let lastCommitDate = null;
+              let openFromCount = 0;
+              let openTargetCount = 0;
+              let proof = isPromote ? 'n/a (promote branch)' : 'NOT FOUND';
+
+              // 1) age of last commit
+              try {
+                const ms = await lastCommitMs(tip);
+                if (ms === null) {
+                  reasons.push('Commit date unavailable');
+                } else {
+                  lastCommitDate = new Date(ms).toISOString();
+                  ageDays = Math.floor((Date.now() - ms) / DAY);
+                  if (ageDays < minAge) reasons.push(`Last commit is ${ageDays}d old (needs >= ${minAge}d)`);
+                }
+              } catch (e) {
+                reasons.push('Could not read last commit');
+                core.warning(`${name}: ${e.message}`);
+              }
+
+              // 2) protected
+              if (branch.protected) reasons.push('Branch is protected');
+
+              // 3) open PRs from OR into this branch (any base). Deleting would close/retarget them.
+              try {
+                const openFrom = await listPRs({ state: 'open', head: `${owner}:${name}` });
+                const openInto = await listPRs({ state: 'open', base: name });
+                openFromCount = openFrom.length;
+                openTargetCount = openInto.length;
+                if (openFromCount > 0) reasons.push(`Open pull request from this branch (#${openFrom.map(p => p.number).join(', #')})`);
+                if (openTargetCount > 0) reasons.push(`Open pull request targets this branch (#${openInto.map(p => p.number).join(', #')})`);
+              } catch (e) {
+                reasons.push('Could not verify open pull requests');
+                core.warning(`${name}: ${e.message}`);
+              }
+
+              // 4) merge proof (feature branches only)
+              if (isFeature) {
+                try {
+                  if (proofMode === 'promote') {
+                    const promoteHead = `${promotePrefix}${tip.slice(0, 12)}`;
+                    const prs = await listPRs({ state: 'all', head: `${owner}:${promoteHead}`, base: baseBranch });
+                    const merged = prs.find(p => p.merged_at);
+                    if (merged) proof = `${promoteHead} merged into ${baseBranch} (#${merged.number})`;
+                    else reasons.push(`No merged ${promoteHead} -> ${baseBranch} PR for this exact tip`);
+                  } else {
+                    const prs = await listPRs({ state: 'closed', head: `${owner}:${name}`, base: baseBranch });
+                    const merged = prs.find(p => p.merged_at && p.head.sha === tip);
+                    if (merged) proof = `PR #${merged.number} merged into ${baseBranch} at this exact tip`;
+                    else reasons.push(`No merged PR into ${baseBranch} whose head equals the current tip`);
+                  }
+                } catch (e) {
+                  reasons.push('Could not verify merge proof');
+                  core.warning(`${name}: ${e.message}`);
+                }
+              }
+
+              report.push({
+                branch: name, kind, sha: tip, lastCommitDate, ageDays,
+                protected: !!branch.protected, openFromCount, openTargetCount, proof,
+                status: reasons.length ? 'EXCLUDED' : 'ELIGIBLE',
+                planned: false,
+                reasons: reasons.length ? reasons.join('; ') : 'All checks passed',
+              });
+            }
+
+            // Oldest first; only the first max_deletions are planned for this run.
+            const eligible = report.filter(b => b.status === 'ELIGIBLE').sort((a, b) => b.ageDays - a.ageDays);
+            eligible.slice(0, maxDeletions).forEach(b => { b.planned = true; });
+            report.sort((a, b) => (b.planned - a.planned) || (a.status === b.status ? 0 : a.status === 'ELIGIBLE' ? -1 : 1) || (b.ageDays ?? -1) - (a.ageDays ?? -1));
+
+            const planned = report.filter(b => b.planned);
+            const deferred = eligible.length - planned.length;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const payload = {
+              generatedAt: new Date().toISOString(),
+              repository: `${owner}/${repo}`,
+              runUrl, baseBranch, proofMode, prefixes, promotePrefix,
+              retentionDays, promoteRetentionDays, maxDeletions, dryRun,
+              totals: { considered: report.length, eligible: eligible.length, planned: planned.length, deferred, excluded: report.length - eligible.length },
+              branches: report,
+            };
+            fs.writeFileSync('branch-cleanup-discovery.json', JSON.stringify(payload, null, 2));
+
+            const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+            const row = b => `<tr class="${b.planned ? 'planned' : (b.status === 'ELIGIBLE' ? 'deferred' : '')}">
+              <td>${esc(b.branch)}</td><td>${esc(b.kind)}</td>
+              <td>${b.planned ? 'DELETE (pending approval)' : (b.status === 'ELIGIBLE' ? 'ELIGIBLE (deferred, over cap)' : 'KEEP')}</td>
+              <td>${esc(b.lastCommitDate || 'Unknown')}</td><td>${esc(b.ageDays ?? 'Unknown')}</td>
+              <td>${esc(b.proof)}</td><td>${esc(b.reasons)}</td></tr>`;
+            const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+              <title>Branch Cleanup - Discovery Report</title>
+              <style>
+                body{font-family:Segoe UI,Arial,sans-serif;margin:30px;color:#1f2937}
+                .notice{padding:14px;background:#fff7e6;border-left:5px solid #e6a23c;margin:18px 0}
+                table{width:100%;border-collapse:collapse;margin-top:14px}
+                th,td{border:1px solid #ddd;padding:8px;text-align:left;overflow-wrap:anywhere;vertical-align:top}
+                th{background:#1f2937;color:#fff} tr:nth-child(even){background:#f4f6f8}
+                tr.planned td{background:#fde8e8} tr.deferred td{background:#fff3cd}
+              </style></head><body>
+              <h1>Branch Cleanup - Discovery Report (Phase 1)</h1>
+              <p><b>Repository:</b> ${esc(payload.repository)} | <b>Base:</b> ${esc(baseBranch)} | <b>Proof mode:</b> ${esc(proofMode)}</p>
+              <p><b>Generated:</b> ${esc(payload.generatedAt)} | <a href="${esc(runUrl)}">Workflow run</a></p>
+              <p><b>Rules:</b> feature branches (${esc(prefixes.join(', '))}) older than ${retentionDays}d with merge proof; promote branches (${esc(promotePrefix)}*) older than ${promoteRetentionDays}d; never protected / open-PR / deny-listed branches.</p>
+              <div class="notice"><b>${dryRun ? 'DRY RUN - nothing will be deleted.' : 'Nothing has been deleted yet.'}</b>
+                ${dryRun ? '' : `Branches marked DELETE are removed only after an approver approves the <code>${esc(process.env.DELETE_ENV)}</code> environment gate on this run.`}
+                Max ${maxDeletions} deletions per run (oldest first).</div>
+              <h2>Summary</h2>
+              <p>Considered: ${payload.totals.considered} | Planned for deletion: ${payload.totals.planned} | Eligible but deferred (cap): ${payload.totals.deferred} | Kept/excluded: ${payload.totals.excluded}</p>
+              <table><thead><tr><th>Branch</th><th>Type</th><th>Decision</th><th>Last commit</th><th>Age (d)</th><th>Merge proof</th><th>Reasons</th></tr></thead>
+              <tbody>${report.map(row).join('') || '<tr><td colspan="7">No matching branches found</td></tr>'}</tbody></table>
+              </body></html>`;
+            fs.writeFileSync('branch-cleanup-discovery.html', html);
+
+            await core.summary
+              .addHeading('Branch cleanup - discovery', 2)
+              .addRaw(`${dryRun ? '**DRY RUN** - nothing will be deleted.' : '**Nothing deleted yet.** Deletion needs approval of the environment gate.'}`, true)
+              .addTable([
+                [{ data: 'Considered', header: true }, { data: 'Planned delete', header: true }, { data: 'Deferred (cap)', header: true }, { data: 'Kept', header: true }],
+                [String(payload.totals.considered), String(planned.length), String(deferred), String(payload.totals.excluded)],
+              ])
+              .addTable([
+                [{ data: 'Branch', header: true }, { data: 'Type', header: true }, { data: 'Age (d)', header: true }, { data: 'Proof', header: true }],
+                ...planned.map(b => [b.branch, b.kind, String(b.ageDays), b.proof]),
+              ])
+              .write();
+
+            core.setOutput('eligible_count', String(eligible.length));
+            core.setOutput('planned_count', String(planned.length));
+
+      - name: Upload discovery report
+        if: always()
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: branch-cleanup-discovery
+          path: |
+            branch-cleanup-discovery.json
+            branch-cleanup-discovery.html
+          if-no-files-found: error
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  # Phase 2 - Delete (needs approval from the environment's required reviewers)
+  # --------------------------------------------------------------------------
+  delete:
+    name: Phase 2 - Delete approved branches
+    needs: discover
+    if: ${{ !inputs.dry_run && needs.discover.outputs.planned_count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.delete_environment }}
+    permissions:
+      contents: write        # delete refs
+      pull-requests: read    # re-check open PRs right before deleting
+      actions: read          # read who approved this run, for the report
+
+    steps:
+      - name: Download discovery report
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: branch-cleanup-discovery
+
+      - name: Delete approved branches
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const discovery = JSON.parse(fs.readFileSync('branch-cleanup-discovery.json', 'utf8'));
+            const planned = discovery.branches.filter(b => b.planned);
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            // Who approved the environment gate (best effort; never blocks deletion report).
+            let approvers = 'unavailable';
+            try {
+              const res = await github.request('GET /repos/{owner}/{repo}/actions/runs/{run_id}/approvals', { owner, repo, run_id: context.runId });
+              const names = [...new Set(res.data.map(a => a.user?.login).filter(Boolean))];
+              if (names.length) approvers = names.join(', ');
+            } catch (e) { core.warning(`Could not read approvals: ${e.message}`); }
+
+            const deleted = [], skipped = [], failed = [];
+            for (const b of planned) {
+              const ref = `heads/${b.branch}`;
+              try {
+                // 1) branch must still exist and tip must be exactly what the approver reviewed
+                let current;
+                try {
+                  current = await github.rest.git.getRef({ owner, repo, ref });
+                } catch (e) {
+                  if (e.status === 404) { skipped.push({ ...b, why: 'Branch no longer exists' }); continue; }
+                  throw e;
+                }
+                if (current.data.object.sha !== b.sha) {
+                  skipped.push({ ...b, why: `Tip changed since discovery (${b.sha.slice(0, 7)} -> ${current.data.object.sha.slice(0, 7)})` });
+                  continue;
+                }
+                // 2) re-check open PRs from / into the branch
+                const openFrom = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', head: `${owner}:${b.branch}`, per_page: 100 });
+                const openInto = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', base: b.branch, per_page: 100 });
+                if (openFrom.length || openInto.length) {
+                  skipped.push({ ...b, why: 'Open pull request appeared since discovery' });
+                  continue;
+                }
+                // 3) delete
+                await github.rest.git.deleteRef({ owner, repo, ref });
+                deleted.push({ ...b, restore: `git push origin ${b.sha}:refs/heads/${b.branch}` });
+                core.info(`Deleted ${b.branch} (${b.sha})`);
+              } catch (e) {
+                failed.push({ ...b, why: e.message });
+                core.warning(`${b.branch}: ${e.message}`);
+              }
+            }
+
+            const result = {
+              generatedAt: new Date().toISOString(),
+              repository: `${owner}/${repo}`,
+              runUrl, approvedBy: approvers,
+              discoveryGeneratedAt: discovery.generatedAt,
+              totals: { planned: planned.length, deleted: deleted.length, skipped: skipped.length, failed: failed.length },
+              deleted, skipped, failed,
+            };
+            fs.writeFileSync('branch-cleanup-deleted.json', JSON.stringify(result, null, 2));
+
+            const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+            const delRows = deleted.map(b => `<tr><td>${esc(b.branch)}</td><td>${esc(b.kind)}</td><td>${esc(b.ageDays)}</td><td><code>${esc(b.sha)}</code></td><td>${esc(b.proof)}</td><td><code>${esc(b.restore)}</code></td></tr>`).join('');
+            const otherRows = (list, label) => list.map(b => `<tr><td>${esc(b.branch)}</td><td>${label}</td><td>${esc(b.why)}</td></tr>`).join('');
+            const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+              <title>Branch Cleanup - Deletion Report</title>
+              <style>
+                body{font-family:Segoe UI,Arial,sans-serif;margin:30px;color:#1f2937}
+                table{width:100%;border-collapse:collapse;margin:12px 0 24px}
+                th,td{border:1px solid #ddd;padding:8px;text-align:left;overflow-wrap:anywhere;vertical-align:top}
+                th{background:#1f2937;color:#fff} tr:nth-child(even){background:#f4f6f8}
+                .ok{background:#e6f4ea;padding:12px;border-left:5px solid #34a853;margin:16px 0}
+              </style></head><body>
+              <h1>Branch Cleanup - Deletion Report (Phase 2)</h1>
+              <p><b>Repository:</b> ${esc(result.repository)} | <b>Generated:</b> ${esc(result.generatedAt)} | <a href="${esc(runUrl)}">Workflow run</a></p>
+              <p><b>Approved by:</b> ${esc(approvers)} | <b>Based on discovery from:</b> ${esc(discovery.generatedAt)}</p>
+              <div class="ok">Planned: ${result.totals.planned} | <b>Deleted: ${result.totals.deleted}</b> | Skipped: ${result.totals.skipped} | Failed: ${result.totals.failed}</div>
+              <h2>Deleted branches</h2>
+              <table><thead><tr><th>Branch</th><th>Type</th><th>Age (d)</th><th>Last SHA</th><th>Merge proof</th><th>Restore command</th></tr></thead>
+              <tbody>${delRows || '<tr><td colspan="6">Nothing was deleted</td></tr>'}</tbody></table>
+              <h2>Skipped / failed</h2>
+              <table><thead><tr><th>Branch</th><th>Result</th><th>Reason</th></tr></thead>
+              <tbody>${otherRows(skipped, 'SKIPPED') + otherRows(failed, 'FAILED') || '<tr><td colspan="3">None</td></tr>'}</tbody></table>
+              </body></html>`;
+            fs.writeFileSync('branch-cleanup-deleted.html', html);
+
+            await core.summary
+              .addHeading('Branch cleanup - deleted', 2)
+              .addRaw(`Approved by: ${approvers}`, true)
+              .addTable([
+                [{ data: 'Planned', header: true }, { data: 'Deleted', header: true }, { data: 'Skipped', header: true }, { data: 'Failed', header: true }],
+                [String(result.totals.planned), String(result.totals.deleted), String(result.totals.skipped), String(result.totals.failed)],
+              ])
+              .addTable([
+                [{ data: 'Deleted branch', header: true }, { data: 'Last SHA', header: true }],
+                ...deleted.map(b => [b.branch, b.sha]),
+              ])
+              .write();
+
+            if (failed.length) core.setFailed(`${failed.length} branch deletion(s) failed - see report.`);
+
+      - name: Upload deletion report
+        if: always()
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: branch-cleanup-deleted
+          path: |
+            branch-cleanup-deleted.json
+            branch-cleanup-deleted.html
+          if-no-files-found: warn
+          retention-days: 90

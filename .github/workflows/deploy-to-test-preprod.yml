@@ -266,6 +266,8 @@ jobs:
       # Compute selectors HERE from the checked-out merge commit.
       # Do not use job outputs: multiline GITHUB_OUTPUT was passing repo
       # file paths into --select, so dbt matched 0 nodes and built nothing.
+      # Also rebuild feature SQL left on test by an earlier failed merge of
+      # this same branch (retry PRs whose merge diff is only a dummy edit).
       - name: Build changed dbt models (selective - direct changes only)
         timeout-minutes: 340
         working-directory: datahub_refinery
@@ -280,11 +282,22 @@ jobs:
           fi
           echo "Changed files in this PR:"
           echo "$CHANGED"
+          git -C "$GITHUB_WORKSPACE" fetch --no-tags origin main || echo "warning: could not fetch origin/main"
+          STRANDED=$(bash "$GITHUB_WORKSPACE/scripts/ci_stranded_feature_files.sh" HEAD origin/main sql || true)
+          if [ -n "$STRANDED" ]; then
+            echo "Feature SQL already on test but not on main (retry rebuild):"
+            echo "$STRANDED"
+          fi
           # path: is relative to the dbt project (this working-directory).
-          mapfile -t SELS < <(printf '%s\n' "$CHANGED" \
-            | sed 's/\r$//' \
-            | grep -E '^datahub_refinery/(models|snapshots)/.*\.sql$' \
-            | sed 's|^datahub_refinery/||;s|^|path:|' || true)
+          # Merge-diff selection stays models/snapshots only (unchanged happy path).
+          mapfile -t SELS < <({
+              printf '%s\n' "$CHANGED" \
+                | grep -E '^datahub_refinery/(models|snapshots)/.*\.sql$' || true
+              printf '%s\n' "$STRANDED" \
+                | grep -E '^datahub_refinery/(models|snapshots|tests)/.*\.sql$' || true
+            } \
+            | sed 's/\r$//;s|^datahub_refinery/||;s|^|path:|' \
+            | sort -u)
           if [ ${#SELS[@]} -eq 0 ]; then
             echo "No model/snapshot SQL changes in this PR - nothing to build"
             exit 0
@@ -517,10 +530,20 @@ jobs:
           fi
           echo "Changed files in this PR:"
           echo "$CHANGED"
-          mapfile -t SELS < <(printf '%s\n' "$CHANGED" \
-            | sed 's/\r$//' \
-            | grep -E '^datahub_refinery/(models|snapshots)/.*\.sql$' \
-            | sed 's|^datahub_refinery/||;s|^|path:|' || true)
+          git -C "$GITHUB_WORKSPACE" fetch --no-tags origin main || echo "warning: could not fetch origin/main"
+          STRANDED=$(bash "$GITHUB_WORKSPACE/scripts/ci_stranded_feature_files.sh" HEAD origin/main sql || true)
+          if [ -n "$STRANDED" ]; then
+            echo "Feature SQL already on test but not on main (retry rebuild):"
+            echo "$STRANDED"
+          fi
+          mapfile -t SELS < <({
+              printf '%s\n' "$CHANGED" \
+                | grep -E '^datahub_refinery/(models|snapshots)/.*\.sql$' || true
+              printf '%s\n' "$STRANDED" \
+                | grep -E '^datahub_refinery/(models|snapshots|tests)/.*\.sql$' || true
+            } \
+            | sed 's/\r$//;s|^datahub_refinery/||;s|^|path:|' \
+            | sort -u)
           if [ ${#SELS[@]} -eq 0 ]; then
             echo "No model/snapshot SQL changes in this PR - nothing to build"
             exit 0
@@ -712,8 +735,13 @@ jobs:
           # 1) Cherry-pick -m 1 when it applies cleanly (exact PR patch).
           # 2) If a shared yml/delete conflicts, keep going: take the
           #    TEST merge version of *unmerged* paths only. Other PRs'
-          #    SQL models are not added. TEST/PREPROD/PROD still build
-          #    only this PR's SQL.
+          #    SQL models are not added.
+          # 3) Overwrite this feature's model/snapshot/test files with the
+          #    full blobs from the tested merge. Needed when a retry merge
+          #    only patches a comma/space onto files whose real change was
+          #    already on test from a failed earlier merge (cherry-pick
+          #    would otherwise apply the tiny patch onto old main content).
+          #    First successful merge: same bytes as the cherry-pick.
           # -------------------------------------------------
           git checkout -B "$PROMO_BRANCH" origin/main
           echo "Files this PR introduced into TEST:"
@@ -742,6 +770,16 @@ jobs:
               exit 1
             fi
           fi
+          echo "Syncing this feature's files from the tested merge (full file content):"
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            echo "  tested version: $path"
+            if git cat-file -e "${TEST_MERGE_SHA}:${path}" </dev/null 2>/dev/null; then
+              git checkout "$TEST_MERGE_SHA" -- "$path" </dev/null
+            else
+              git rm -f --ignore-unmatch -- "$path" </dev/null || true
+            fi
+          done < <(bash scripts/ci_stranded_feature_files.sh "$TEST_MERGE_SHA" origin/main promote || true)
           if git diff --cached --quiet; then
             echo "Nothing to promote."
             echo "The tested source changes are already represented in main."

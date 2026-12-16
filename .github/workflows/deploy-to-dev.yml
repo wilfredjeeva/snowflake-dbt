@@ -1,28 +1,24 @@
-# Manual selective (or full) dbt build -> DEV
-# Purpose  : Let developers run feature-branch models in Snowflake DEV from
-#             GitHub Actions so a dropped dbt/Snowflake VM session does not
-#             lose the run. Does not promote to TEST/PREPROD/PROD.
-# Trigger  : Manual only (workflow_dispatch).
+# Selective (or full) dbt build -> DEV
+# Purpose  : Run feature-branch models in Snowflake DEV from GitHub Actions.
+#             Does not promote to TEST/PREPROD/PROD.
 #
-# How to run
-#   1. This YAML must already be committed on the FEATURE branch you will
-#      select. "Workflow dispatch unavailable" means it is not on that branch
-#      yet — merge/rebase test (after this file is on test) into the feature
-#      branch, or commit this file onto the feature branch, then retry.
-#   2. Actions → manual-selective-deploy-to-dev → Run workflow
+# Trigger  : workflow_dispatch only (Actions > deploy-to-dev > Run workflow).
+#            No push trigger - GitHub always creates PR Checks for push
+#            workflows (even when jobs are skipped), which adds noise.
+#
+# After Snowflake / feature work
+#   1. Push the feature branch as usual.
+#   2. Actions > deploy-to-dev > Run workflow
 #   3. "Use workflow from" = your feature branch (never test / main)
-#   4. run_title = what you want shown in the Actions run list
-#   5. dbt_selector = model names or path:...sql (blank = entire project)
-#   6. dbt_exclude = optional hitchhiker tests / extra nodes
+#   4. run_title / dbt_selector / dbt_exclude
+#      (blank selector = entire project)
 #
-# GitHub cannot hide test/main from the "Use workflow from" list if this file
-# exists on those branches. The job fails if they are selected. Also set the
-# DEV GitHub Environment → Deployment branches → Selected branches → feature/*
+# DEV GitHub Environment > Deployment branches > Selected branches > feature/*
 #
 # Shared DEV: other developers' tables can change while you run. Do not use
 # this as a substitute for the TEST merge pipeline.
 
-name: manual-selective-deploy-to-dev
+name: deploy-to-dev
 run-name: "${{ inputs.run_title }}"
 
 on:
@@ -48,24 +44,29 @@ on:
         default: ""
         type: string
 
+concurrency:
+  group: selective-dev-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   actions: read
 
 jobs:
-  selective_deploy_dev:
-    name: "DEV  [${{ inputs.run_title }}]"
+  resolve_params:
+    name: Resolve selector
     runs-on: ubuntu-latest
-    # Must match the GitHub Environment name (screenshot: DEV).
-    environment: DEV
-    timeout-minutes: 360
-    # Block test / main / promote even if someone picks them in the dropdown.
-    # Pair this with DEV environment "Deployment branches" = feature/*
+    timeout-minutes: 5
     if: |
       github.ref != 'refs/heads/main' &&
       github.ref != 'refs/heads/test' &&
       !startsWith(github.ref, 'refs/heads/promote-')
-
+    outputs:
+      should_run: ${{ steps.resolve.outputs.should_run }}
+      run_title: ${{ steps.resolve.outputs.run_title }}
+      dbt_selector: ${{ steps.resolve.outputs.dbt_selector }}
+      dbt_exclude: ${{ steps.resolve.outputs.dbt_exclude }}
+      reason: ${{ steps.resolve.outputs.reason }}
     steps:
       - name: Require a feature branch
         run: |
@@ -83,18 +84,60 @@ jobs:
               ;;
           esac
 
+      - name: Resolve selector / exclude
+        id: resolve
+        env:
+          INPUT_TITLE: ${{ inputs.run_title }}
+          INPUT_SELECTOR: ${{ inputs.dbt_selector }}
+          INPUT_EXCLUDE: ${{ inputs.dbt_exclude }}
+          INPUT_REASON: ${{ inputs.reason }}
+        run: |
+          python3 << 'PY'
+          import os
+
+          def out(name: str, value: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{name}<<EOF\n{value}\nEOF\n")
+
+          title = (os.environ.get("INPUT_TITLE") or "").strip()
+          selector = (os.environ.get("INPUT_SELECTOR") or "").strip()
+          exclude = (os.environ.get("INPUT_EXCLUDE") or "").strip()
+          reason = (os.environ.get("INPUT_REASON") or "").strip()
+          print("Source: workflow_dispatch")
+          if not selector:
+              print("Selector blank -> entire project")
+          print(f"title    = {title}")
+          print(f"selector = {selector or '<entire project>'}")
+          print(f"exclude  = {exclude or '<none>'}")
+          out("should_run", "true")
+          out("run_title", title)
+          out("dbt_selector", selector)
+          out("dbt_exclude", exclude)
+          out("reason", reason)
+          PY
+
+  selective_deploy_dev:
+    name: "DEV  [${{ needs.resolve_params.outputs.run_title }}]"
+    needs: resolve_params
+    if: needs.resolve_params.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    # Must match the GitHub Environment name (screenshot: DEV).
+    environment: DEV
+    timeout-minutes: 360
+
+    steps:
       - name: Log run parameters
         run: |
           echo "=================================================="
           echo "  SELECTIVE DEV BUILD"
-          echo "  Title    : ${{ inputs.run_title }}"
+          echo "  Title    : ${{ needs.resolve_params.outputs.run_title }}"
           echo "  Branch   : ${{ github.ref_name }}  (${{ github.sha }})"
-          echo "  Selector : ${{ inputs.dbt_selector }}"
-          echo "  Exclude  : ${{ inputs.dbt_exclude }}"
-          echo "  Reason   : ${{ inputs.reason }}"
+          echo "  Selector : ${{ needs.resolve_params.outputs.dbt_selector }}"
+          echo "  Exclude  : ${{ needs.resolve_params.outputs.dbt_exclude }}"
+          echo "  Reason   : ${{ needs.resolve_params.outputs.reason }}"
           echo "  Actor    : ${{ github.actor }}"
+          echo "  Event    : ${{ github.event_name }}"
           echo "=================================================="
-          echo "Pick your feature branch in 'Use workflow from' — that is the code that is built."
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -168,8 +211,8 @@ jobs:
         timeout-minutes: 340
         working-directory: datahub_refinery
         env:
-          DBT_SELECTOR: ${{ inputs.dbt_selector }}
-          DBT_EXCLUDE: ${{ inputs.dbt_exclude }}
+          DBT_SELECTOR: ${{ needs.resolve_params.outputs.dbt_selector }}
+          DBT_EXCLUDE: ${{ needs.resolve_params.outputs.dbt_exclude }}
         run: |
           set -euo pipefail
           echo "Branch   : ${{ github.ref_name }}"
@@ -192,14 +235,14 @@ jobs:
       - name: Generate dbt HTML report
         if: always() && hashFiles('datahub_refinery/target/run_results.json') != ''
         env:
-          DBT_REPORT_TITLE: ${{ inputs.run_title }}
+          DBT_REPORT_TITLE: ${{ needs.resolve_params.outputs.run_title }}
           DBT_REPORT_ENV: DEV
           DBT_REPORT_BRANCH: ${{ github.ref_name }}
           DBT_REPORT_SHA: ${{ github.sha }}
           DBT_REPORT_ACTOR: ${{ github.actor }}
-          DBT_REPORT_SELECTOR: ${{ inputs.dbt_selector }}
-          DBT_REPORT_EXCLUDE: ${{ inputs.dbt_exclude }}
-          DBT_REPORT_REASON: ${{ inputs.reason }}
+          DBT_REPORT_SELECTOR: ${{ needs.resolve_params.outputs.dbt_selector }}
+          DBT_REPORT_EXCLUDE: ${{ needs.resolve_params.outputs.dbt_exclude }}
+          DBT_REPORT_REASON: ${{ needs.resolve_params.outputs.reason }}
         run: python scripts/dbt_report.py
 
       - name: Upload dbt HTML report

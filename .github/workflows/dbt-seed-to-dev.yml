@@ -1,0 +1,292 @@
+# dbt seed (CSV -> Snowflake table) -> DEV
+# Purpose  : DEs commit a CSV (extracted from legacy SQL DBs) on a FEATURE branch
+#            and this workflow loads it into Snowflake DEV with `dbt seed`.
+#
+# Trigger  : workflow_dispatch only (Actions > dbt-seed-to-dev > Run workflow).
+#
+# Branch   : FEATURE BRANCHES ONLY. Refuses to run from test, main or promote-*.
+#            (Also restrict the DEV GitHub Environment to feature/* branches.)
+#
+# How a DE uses it (matches Snowflake Workspace "Seed" + --select <name>)
+#   1. Branch from main:  feature/<ticket>_<short_name>
+#   2. Add the CSV under datahub_refinery/seeds/:
+#        Preferred (controls schema, no macro changes):
+#          seeds/Addresses/DimStreets_sql.csv  -> DEV_DB.ADDRESSES.DIMSTREETS_SQL
+#        Flat (lands in profile default schema, often DEFAULT):
+#          seeds/DimStreets_sql.csv
+#      - file name (without .csv) = Snowflake table name
+#      - first row = column headers
+#      - ignore any companion .sql files (dbt seed only reads .csv)
+#   3. Push the branch.
+#   4. Actions > dbt-seed-to-dev > Run workflow
+#        Use workflow from = your feature branch
+#        seed_names        = DimStreets_sql     (same as CLI --select)
+#        target_schema     = Addresses          (optional; copies CSV under seeds/<Schema>/ for this run)
+#
+# Schema without touching generate_schema_name
+#   The existing macro uses path folder when fqn has 3+ parts (seeds/<Schema>/<file>.csv).
+#   Flat seeds fall back to the profile schema. This workflow never edits macros;
+#   optional target_schema only relocates the CSV into seeds/<Schema>/ for the run.
+#
+# Notes
+#   - Re-running replaces table contents (truncate + reload).
+#     Tick full_refresh if columns/types changed (drop + recreate).
+#   - dbt seed is for small/medium CSVs (keep well under ~100 MB).
+
+name: dbt-seed-to-dev
+run-name: "${{ inputs.run_title }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_title:
+        description: "Name shown in the Actions run list (ticket / dataset)"
+        required: true
+        type: string
+      seed_names:
+        description: "Same as CLI --select: CSV name(s) without .csv, space-separated. Example: DimStreets_sql"
+        required: true
+        type: string
+      target_schema:
+        description: "Optional schema (e.g. Addresses). Places CSV under seeds/<Schema>/ for this run. Blank = keep file path as committed"
+        required: false
+        default: ""
+        type: string
+      full_refresh:
+        description: "Drop + recreate the table (use if columns/types changed)"
+        required: false
+        default: false
+        type: boolean
+      reason:
+        description: "Why this run (ticket / audit)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: dbt-seed-dev-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  seed_to_dev:
+    name: "Seed > DEV  [${{ inputs.run_title }}]"
+    runs-on: ubuntu-latest
+    environment: DEV
+    timeout-minutes: 60
+    if: |
+      github.ref != 'refs/heads/main' &&
+      github.ref != 'refs/heads/test' &&
+      !startsWith(github.ref, 'refs/heads/promote-') &&
+      startsWith(github.ref, 'refs/heads/')
+
+    steps:
+      - name: Require a feature branch
+        run: |
+          set -euo pipefail
+          branch="${GITHUB_REF_NAME}"
+          echo "Requested branch: ${branch}"
+          case "${branch}" in
+            test|main|promote-*)
+              echo "::error::dbt seed is only allowed from feature branches (got '${branch}'). Select your feature branch in 'Use workflow from'."
+              exit 1
+              ;;
+          esac
+
+      - name: Log run parameters
+        run: |
+          echo "=================================================="
+          echo "  DBT SEED -> DEV"
+          echo "  Title         : ${{ inputs.run_title }}"
+          echo "  Branch        : ${{ github.ref_name }}  (${{ github.sha }})"
+          echo "  Seeds         : ${{ inputs.seed_names }}"
+          echo "  Target schema : ${{ inputs.target_schema }}"
+          echo "  Full refresh  : ${{ inputs.full_refresh }}"
+          echo "  Reason        : ${{ inputs.reason }}"
+          echo "  Actor         : ${{ github.actor }}"
+          echo "=================================================="
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Validate seed names and CSV files
+        id: find_seeds
+        env:
+          SEED_NAMES: ${{ inputs.seed_names }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(echo "${SEED_NAMES}" | tr -d '[:space:]')" ]; then
+            echo "::error::seed_names is empty. Provide at least one CSV name (without .csv), e.g. DimStreets_sql."
+            exit 1
+          fi
+          mkdir -p datahub_refinery/seeds
+          for name in ${SEED_NAMES}; do
+            if ! [[ "${name}" =~ ^[A-Za-z0-9_]+$ ]]; then
+              echo "::error::Invalid seed name '${name}'. Use only letters, digits and underscores (CSV file name without .csv)."
+              exit 1
+            fi
+            mapfile -t hits < <(find datahub_refinery/seeds -type f -iname "${name}.csv" 2>/dev/null || true)
+            if [ "${#hits[@]}" -eq 0 ]; then
+              echo "::error::CSV not found on this branch for seed '${name}'. Commit datahub_refinery/seeds/${name}.csv or seeds/<Schema>/${name}.csv and push."
+              exit 1
+            fi
+            if [ "${#hits[@]}" -gt 1 ]; then
+              echo "::error::Multiple CSVs named ${name}.csv found:"
+              printf '  %s\n' "${hits[@]}"
+              echo "Keep one path per seed name."
+              exit 1
+            fi
+            f="${hits[0]}"
+            echo "Found ${f} ($(wc -c < "${f}") bytes, $(wc -l < "${f}") lines)"
+          done
+
+      - name: Place seeds under schema folder (no macro changes)
+        env:
+          SEED_NAMES: ${{ inputs.seed_names }}
+          TARGET_SCHEMA: ${{ inputs.target_schema }}
+        run: |
+          set -euo pipefail
+          SCHEMA="$(echo "${TARGET_SCHEMA}" | tr -d '[:space:]')"
+          if [ -z "${SCHEMA}" ]; then
+            echo "No target_schema — using committed path."
+            echo "  Flat seeds/foo.csv          -> profile default schema"
+            echo "  seeds/<Schema>/foo.csv      -> schema from folder (existing generate_schema_name)"
+            exit 0
+          fi
+          if ! [[ "${SCHEMA}" =~ ^[A-Za-z0-9_]+$ ]]; then
+            echo "::error::Invalid target_schema '${TARGET_SCHEMA}'. Use letters, digits, underscores only."
+            exit 1
+          fi
+          dest_dir="datahub_refinery/seeds/${SCHEMA}"
+          mkdir -p "${dest_dir}"
+          for name in ${SEED_NAMES}; do
+            mapfile -t hits < <(find datahub_refinery/seeds -type f -iname "${name}.csv" 2>/dev/null || true)
+            src="${hits[0]}"
+            dest="${dest_dir}/${name}.csv"
+            if [ "${src}" = "${dest}" ]; then
+              echo "Already in place: ${dest}"
+              continue
+            fi
+            cp -f "${src}" "${dest}"
+            # Avoid duplicate seed names under seeds/ for this run
+            if [ "${src}" != "${dest}" ]; then
+              rm -f "${src}"
+            fi
+            echo "Placed ${name}.csv -> ${dest} (schema=${SCHEMA} via folder path)"
+          done
+
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip dependencies
+        uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-dbt-${{ hashFiles('**/packages.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-dbt-
+
+      - name: Install dbt and Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install dbt-core==1.9.4 dbt-snowflake==1.9.2 pyyaml
+
+      - name: Write Snowflake private key
+        run: |
+          printf '%s' "${{ secrets.SNOWFLAKE_PRIVATE_KEY }}" > $HOME/sf_key.p8
+          chmod 600 $HOME/sf_key.p8
+
+      - name: Install dbt packages
+        run: |
+          cd datahub_refinery
+          dbt deps --target dev
+
+      - name: Write CI profiles.yml (dev)
+        env:
+          SF_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SF_USER: ${{ secrets.SNOWFLAKE_USER }}
+          SF_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+          SF_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+          SF_DB: ${{ secrets.SNOWFLAKE_DB }}
+          SF_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
+          SF_PASSPHRASE: ${{ secrets.SNOWFLAKE_KEY_PASSPHRASE }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, pathlib, json
+          e = os.environ
+          content = f"""datahub_refinery:
+            target: dev
+            outputs:
+              dev:
+                type: snowflake
+                account: {json.dumps(e['SF_ACCOUNT'])}
+                user: {json.dumps(e['SF_USER'])}
+                role: {json.dumps(e['SF_ROLE'])}
+                warehouse: {json.dumps(e['SF_WAREHOUSE'])}
+                database: {json.dumps(e['SF_DB'])}
+                schema: {json.dumps(e['SF_SCHEMA'])}
+                private_key_path: "/home/runner/sf_key.p8"
+                private_key_passphrase: {json.dumps(e['SF_PASSPHRASE'])}
+                threads: 4
+                client_session_keep_alive: true
+                client_session_keep_alive_heartbeat_frequency: 900
+          """
+          pathlib.Path("datahub_refinery/profiles.yml").write_text(content)
+          print("CI profiles.yml written for dev.")
+          PYEOF
+
+      - name: "dbt seed to DEV"
+        timeout-minutes: 45
+        working-directory: datahub_refinery
+        env:
+          SEED_NAMES: ${{ inputs.seed_names }}
+          FULL_REFRESH: ${{ inputs.full_refresh }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "${FULL_REFRESH}" = "true" ]; then
+            extra+=(--full-refresh)
+          fi
+          # Same shape as Snowflake Workspace: Seed + --select DimStreets_sql
+          dbt seed \
+            --target dev \
+            --profiles-dir . \
+            --select ${SEED_NAMES} \
+            "${extra[@]}"
+
+      - name: Summary - where the tables landed
+        if: always() && hashFiles('datahub_refinery/target/run_results.json') != ''
+        working-directory: datahub_refinery
+        run: |
+          python3 - << 'PYEOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          rr = json.load(open("target/run_results.json"))
+          mf = json.load(open("target/manifest.json"))
+          print("### dbt seed -> DEV\n")
+          print("| Seed | Status | Table | Rows loaded |")
+          print("|------|--------|-------|-------------|")
+          for r in rr["results"]:
+              node = mf["nodes"].get(r["unique_id"], {})
+              fq = ".".join(
+                  str(node.get(k, "?")).upper() for k in ("database", "schema", "alias")
+              )
+              rows = (r.get("adapter_response") or {}).get("rows_affected", "")
+              print(f"| {node.get('name', r['unique_id'])} | {r['status']} | `{fq}` | {rows} |")
+          PYEOF
+
+      - name: Upload dbt JSON artifacts
+        if: always()
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: "dbt_seed_artifacts_dev_${{ github.run_id }}"
+          path: |
+            datahub_refinery/target/run_results.json
+            datahub_refinery/target/manifest.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Cleanup private key
+        if: always()
+        run: rm -f $HOME/sf_key.p8

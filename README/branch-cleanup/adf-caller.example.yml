@@ -1,0 +1,53 @@
+# Branch cleanup - ADF repo caller (copy to .github/workflows/branch-cleanup.yml in EACH ADF repo:
+# non-sensitive and sensitive). The real logic lives in the dbt repo's reusable workflow.
+#
+# Before this works:
+#   1. dbt repo > Settings > Actions > General > Access: allow other repositories in the
+#      organization to use its workflows (needed because the repo is private).
+#   2. In THIS (ADF) repo create Environment "branch-cleanup" with required reviewers
+#      (Paul + Sohail) and Deployment branches = main only.
+#   3. Confirm this ADF repo's collaboration branch (base_branch below) and its merge
+#      method. proof_mode "merged-pr" works for merge commits AND squash merges.
+#
+# Pin the reusable workflow to a tag or commit SHA once it is released (best practice);
+# "@main" below is only for the first rollout.
+
+name: branch-cleanup
+run-name: "Branch cleanup (${{ github.event_name == 'schedule' && 'scheduled' || (inputs.dry_run && 'dry-run' || 'manual') }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "true = report only (no deletion, no approval gate). false = report, then wait for approval, then delete."
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 3 * * 1"   # Mondays 03:00 UTC = 08:30 IST
+
+concurrency:
+  group: branch-cleanup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    name: Branch cleanup
+    uses: westminster-city-council/datahub_dbt_transformations/.github/workflows/branch-cleanup-reusable.yml@main
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+    with:
+      base_branch: main                      # ADF collaboration branch - confirm for this repo
+      branch_prefixes: "feature/,feat/,chore/,fix/"
+      promote_prefix: "promote-"             # ADF repos normally have none; harmless
+      retention_days: 30
+      promote_retention_days: 7
+      proof_mode: merged-pr                  # PR into base_branch merged at the branch's exact tip
+      deny_list: "main,master,test,develop,dev,adf_publish"   # adf_publish must NEVER be deleted
+      max_deletions: 25
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      delete_environment: branch-cleanup
